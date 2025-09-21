@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Banco de Puntos</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif;margin:0;padding:24px;background:#f7f7fb}
+    h1{margin-top:0}
+    .card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:16px;margin-bottom:16px;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+    input,button,select{padding:8px 10px;border:1px solid #d1d5db;border-radius:10px}
+    button{cursor:pointer}
+    table{width:100%;border-collapse:collapse;margin-top:12px;background:#fff}
+    th,td{padding:10px;border-bottom:1px solid #eee;text-align:left}
+    .row{display:flex;gap:8px;flex-wrap:wrap}
+    .hidden{display:none}
+    .tag{background:#eef2ff;color:#3730a3;padding:2px 8px;border-radius:999px;font-size:12px}
+  </style>
+</head>
+<body>
+  <h1>Banco de Puntos <span class="tag">Firebase + ESP32</span></h1>
+
+  <!-- Login -->
+  <div class="card" id="authCard">
+    <h2>Acceso</h2>
+    <div class="row">
+      <input id="email" type="email" placeholder="Correo" />
+      <input id="password" type="password" placeholder="Contraseña" />
+      <button id="loginBtn">Ingresar</button>
+      <button id="logoutBtn" class="hidden">Salir</button>
+    </div>
+    <p id="whoami"></p>
+  </div>
+
+  <!-- Gestión de estudiantes -->
+  <div class="card hidden" id="appCard">
+    <h2>Estudiantes</h2>
+    <div class="row">
+      <input id="studentName" placeholder="Nombre del estudiante" />
+      <button id="addStudentBtn">Añadir estudiante</button>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Nombre</th>
+          <th>Puntos</th>
+          <th>Acciones</th>
+        </tr>
+      </thead>
+      <tbody id="studentsTbody"></tbody>
+    </table>
+  </div>
+
+  <script type="module">
+    // --- Firebase SDK (v9 modular) ---
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-app.js";
+    import {
+      getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut
+    } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-auth.js";
+    import {
+      getDatabase, ref, push, onValue, update, set
+    } from "https://www.gstatic.com/firebasejs/9.22.2/firebase-database.js";
+
+    // TODO: Reemplaza con tu configuración
+    const firebaseConfig = {
+      apiKey: "AIzaSyA5TitNDt8pCEbZMGOOpgi8EV7dLzL1wS8",
+      authDomain: "bancov1.firebaseapp.com",
+      databaseURL: "https://bancov1-default-rtdb.firebaseio.com", // MUY IMPORTANTE para Realtime DB
+      projectId: "bancov1",
+      storageBucket: "bancov1.firebasestorage.app",
+      messagingSenderId: "275053740079",
+      appId: "1:275053740079:web:7bcbb6a5ed4b53e59f06da",
+      measurementId: "G-WRP4L3GW41"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getDatabase(app);
+
+    // --- UI refs ---
+    const authCard = document.getElementById('authCard');
+    const appCard  = document.getElementById('appCard');
+    const whoami   = document.getElementById('whoami');
+    const emailEl  = document.getElementById('email');
+    const passEl   = document.getElementById('password');
+    const loginBtn = document.getElementById('loginBtn');
+    const logoutBtn= document.getElementById('logoutBtn');
+
+    const studentName = document.getElementById('studentName');
+    const addStudentBtn = document.getElementById('addStudentBtn');
+    const studentsTbody = document.getElementById('studentsTbody');
+
+    // --- Auth ---
+    loginBtn.addEventListener('click', async () => {
+      const email = emailEl.value.trim();
+      const pass  = passEl.value.trim();
+      if(!email || !pass) return alert('Completa email y contraseña');
+      try {
+        await signInWithEmailAndPassword(auth, email, pass);
+      } catch (e) {
+        console.error(e);
+        alert('Error al iniciar sesión: ' + (e?.message || e));
+      }
+    });
+
+    logoutBtn.addEventListener('click', () => signOut(auth));
+
+    onAuthStateChanged(auth, user => {
+      if (user) {
+        whoami.textContent = `Conectado como: ${user.email}`;
+        loginBtn.classList.add('hidden');
+        logoutBtn.classList.remove('hidden');
+        appCard.classList.remove('hidden');
+        loadStudents();
+      } else {
+        whoami.textContent = '';
+        loginBtn.classList.remove('hidden');
+        logoutBtn.classList.add('hidden');
+        appCard.classList.add('hidden');
+        studentsTbody.innerHTML = '';
+      }
+    });
+
+    // --- Data model ---
+    // RTDB estructura:
+    // users/
+    //   <autoId> : { name: "Ana", points: 0, createdBy: <uid_docente> }
+
+    function renderRow(id, data) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${data.name || '(sin nombre)'}</td>
+        <td><strong>${data.points ?? 0}</strong></td>
+        <td class="row">
+          <button data-action="add" data-id="${id}">+1</button>
+          <button data-action="sub" data-id="${id}">-1</button>
+          <button data-action="reset" data-id="${id}">Reset</button>
+        </td>
+      `;
+      return tr;
+    }
+
+    function attachActions() {
+      studentsTbody.querySelectorAll('button').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          const action = e.currentTarget.dataset.action;
+          const id = e.currentTarget.dataset.id;
+          const userRef = ref(db, `users/${id}`);
+
+          if (action === 'add' || action === 'sub') {
+            // Leemos el valor actual y aplicamos +/- 1 (optimista con set)
+            // Para evitar condiciones de carrera en producción usarías una Cloud Function transaccional.
+            const current = Number(e.currentTarget.closest('tr').children[1].innerText) || 0;
+            const next = action === 'add' ? current + 1 : current - 1;
+            await update(userRef, { points: next });
+          } else if (action === 'reset') {
+            await update(userRef, { points: 0 });
+          }
+        });
+      });
+    }
+
+    function loadStudents() {
+      const usersRef = ref(db, 'users');
+      onValue(usersRef, (snap) => {
+        const data = snap.val() || {};
+        studentsTbody.innerHTML = '';
+        Object.entries(data).forEach(([id, obj]) => {
+          const row = renderRow(id, obj);
+          studentsTbody.appendChild(row);
+        });
+        attachActions();
+      });
+    }
+
+    // Añadir estudiante
+    addStudentBtn.addEventListener('click', async () => {
+      const name = studentName.value.trim();
+      if(!name) return alert('Escribe un nombre');
+      const u = auth.currentUser;
+      try {
+        await push(ref(db, 'users'), {
+          name,
+          points: 0,
+          createdBy: u ? u.uid : null,
+          createdAt: Date.now()
+        });
+        studentName.value = '';
+      } catch (e) {
+        console.error(e);
+        alert('No se pudo crear el estudiante');
+      }
+    });
+  </script>
+</body>
+</html>
